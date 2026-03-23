@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     fmt::Write,
     path::Path,
+    str::FromStr,
 };
 
 use anyhow::{Context, bail};
@@ -10,20 +11,26 @@ use itertools::Itertools;
 use owo_colors::OwoColorize;
 use thiserror::Error;
 use tracing::{debug, warn};
-use uv_cache::Cache;
-use uv_client::BaseClientBuilder;
-use uv_distribution_types::{InstalledDist, Name, Requirement};
+use uv_cache::{Cache, CacheBucket};
+use uv_client::{BaseClientBuilder, Connectivity};
+use uv_configuration::GitLfsSetting;
+use uv_distribution_types::{
+    InstalledDist, Name, Requirement, RequirementSource, RequiresPython, UnresolvedRequirement,
+};
 use uv_errors::{ErrorWithHints, Hint, Hints};
-use uv_fs::Simplified;
 #[cfg(unix)]
 use uv_fs::replace_symlink;
+use uv_fs::{CWD, Simplified};
+use uv_git::GitResolver;
 use uv_installer::SitePackages;
 use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifier, VersionSpecifiers};
 use uv_preview::Preview;
+use uv_pypi_types::{LenientVersionSpecifiers, PyProjectToml};
 use uv_python::{
     EnvironmentPreference, Interpreter, PythonDownloads, PythonEnvironment, PythonInstallation,
-    PythonPreference, PythonRequest, PythonVariant, VersionRequest,
+    PythonPreference, PythonRequest, PythonVariant, PythonVersionFile, VersionFileDiscoveryOptions,
+    VersionRequest,
 };
 use uv_settings::{PythonInstallMirrors, ToolOptions};
 use uv_shell::Shell;
@@ -131,6 +138,140 @@ pub(crate) fn remove_entrypoints(tool: &Tool) {
             );
         }
     }
+}
+
+/// Select a Python request for a tool invocation, considering explicit requests, global version
+/// files, and `requires-python` metadata from direct source requirements.
+pub(crate) async fn select_python_request(
+    python_request: Option<PythonRequest>,
+    requirement: Option<&UnresolvedRequirement>,
+    no_config: bool,
+    lfs: GitLfsSetting,
+    git_resolver: &GitResolver,
+    client_builder: &BaseClientBuilder<'_>,
+    cache: &Cache,
+) -> Result<Option<PythonRequest>, ProjectError> {
+    let requires_python = if python_request.is_none() {
+        match requirement {
+            Some(requirement) => {
+                infer_requires_python_from_requirement(
+                    requirement,
+                    lfs,
+                    git_resolver,
+                    client_builder,
+                    cache,
+                )
+                .await
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let python_request = if let Some(request) = python_request {
+        Some(request)
+    } else if let Some(file) = PythonVersionFile::discover(
+        &*CWD,
+        &VersionFileDiscoveryOptions::default()
+            .with_no_config(no_config)
+            .with_no_local(true),
+    )
+    .await?
+    .filter(|file| match (file.version(), requires_python.as_ref()) {
+        (Some(request), Some(requires_python)) => {
+            request.intersects_requires_python(requires_python)
+        }
+        _ => true,
+    }) {
+        file.version().cloned()
+    } else {
+        requires_python
+            .as_ref()
+            .and_then(PythonRequest::from_requires_python)
+    };
+
+    Ok(python_request)
+}
+
+/// Infer `requires-python` from a direct source requirement by reading its `pyproject.toml`.
+async fn infer_requires_python_from_requirement(
+    requirement: &UnresolvedRequirement,
+    lfs: GitLfsSetting,
+    git_resolver: &GitResolver,
+    client_builder: &BaseClientBuilder<'_>,
+    cache: &Cache,
+) -> Option<RequiresPython> {
+    let requirement = requirement
+        .clone()
+        .augment_requirement(None, None, None, lfs.into(), None);
+    let source = requirement.source();
+
+    let requires_python = match source.as_ref() {
+        RequirementSource::Directory { install_path, .. } => {
+            read_requires_python_from_pyproject(&install_path.join("pyproject.toml"))?
+        }
+        RequirementSource::GitDirectory {
+            git, subdirectory, ..
+        } => {
+            let client = match client_builder.build() {
+                Ok(client) => client,
+                Err(err) => {
+                    debug!(
+                        "Failed to create client while inferring `requires-python` (`{requirement}`): {err}"
+                    );
+                    return None;
+                }
+            };
+            let fetch = match git_resolver
+                .fetch(
+                    git,
+                    client.disable_ssl(git.url()),
+                    client.connectivity() == Connectivity::Offline,
+                    cache.bucket(CacheBucket::Git),
+                    None,
+                )
+                .await
+            {
+                Ok(fetch) => fetch,
+                Err(err) => {
+                    debug!(
+                        "Failed to fetch git source while inferring Python request (`{requirement}`): {err}"
+                    );
+                    return None;
+                }
+            };
+
+            let source_path = if let Some(subdirectory) = subdirectory {
+                fetch.path().join(subdirectory)
+            } else {
+                fetch.path().to_path_buf()
+            };
+
+            read_requires_python_from_pyproject(&source_path.join("pyproject.toml"))?
+        }
+        _ => return None,
+    };
+
+    Some(RequiresPython::from_specifiers(&requires_python))
+}
+
+fn read_requires_python_from_pyproject(pyproject_path: &Path) -> Option<VersionSpecifiers> {
+    let content = fs_err::read_to_string(pyproject_path).ok()?;
+    let pyproject = PyProjectToml::from_toml(&content, pyproject_path.user_display()).ok()?;
+    let project = pyproject.project?;
+
+    if project
+        .dynamic
+        .as_ref()
+        .is_some_and(|dynamic| dynamic.iter().any(|field| field == "requires-python"))
+    {
+        return None;
+    }
+
+    let requires_python = project.requires_python?;
+    let requires_python = LenientVersionSpecifiers::from_str(&requires_python).ok()?;
+    Some(VersionSpecifiers::from(requires_python))
 }
 
 /// Given a no-solution error and the [`Interpreter`] that was used during the solve, attempt to
